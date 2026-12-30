@@ -1,0 +1,13 @@
+/target/
+/models/
+*.exe
+*.pdb
+*.ilk
+*.wav
+!/tests/ru-sample.wav
+dictation.log
+/dist/
+.DS_Store
+
+# Reproducible builds of the application
+!/Cargo.lock

@@ -1,5 +1,10 @@
 # tinyasr
 
+## Windows dictation app / Диктовка
+
+Offline dictation app for Windows: [dictation/README.md](dictation/README.md). Офлайн-диктовка для Windows находится в папке dictation.
+
+
 **tinyasr** is a lightweight speech recognition library and collection of quantized INT4 Zipformer models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly).
 
 **Live Web Demo**: https://dkaraush.github.io/tinyasr/web/
