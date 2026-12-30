@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL,
     MA_NOACTIVATE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DPICHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -37,6 +37,7 @@ pub const WM_OVERLAY_MOVED: u32 = 0x8000 + 12;
 pub const WM_OVERLAY_START: u32 = 0x8000 + 13;
 pub const WM_OVERLAY_CLOSE: u32 = 0x8000 + 14;
 pub const WM_OVERLAY_COPY: u32 = 0x8000 + 15;
+pub const WM_OVERLAY_MENU: u32 = 0x8000 + 16;
 
 const TIMER_ANIM: usize = 21;
 const HTTRANSPARENT: isize = -1;
@@ -209,7 +210,11 @@ pub unsafe fn show(hwnd: HWND, mode: Mode, preview: bool) {
     place(hwnd);
     paint(hwnd);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    let _ = SetTimer(hwnd, TIMER_ANIM, 33, None);
+    if mode == Mode::Recording || mode == Mode::Processing {
+        let _ = SetTimer(hwnd, TIMER_ANIM, 33, None);
+    } else {
+        let _ = KillTimer(hwnd, TIMER_ANIM);
+    }
 }
 
 pub unsafe fn hide(hwnd: HWND) {
@@ -401,6 +406,15 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     Hit::Cancel => notify(WM_OVERLAY_CLOSE),
                     _ => {}
                 }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let preview = UI.with(|ui| ui.borrow().preview);
+            let x = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
+            if !preview && hit_at(hwnd, x, y) != Hit::None {
+                notify(WM_OVERLAY_MENU);
             }
             LRESULT(0)
         }
@@ -712,6 +726,7 @@ unsafe fn paint(hwnd: HWND) {
     };
     let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
     if dib.is_invalid() || bits.is_null() {
+        let _ = DeleteDC(mem);
         let _ = ReleaseDC(HWND::default(), screen);
         return;
     }

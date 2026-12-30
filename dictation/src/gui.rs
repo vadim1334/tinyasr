@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -17,16 +17,18 @@ use windows::Win32::UI::Shell::{
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, LoadImageW,
     LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, EVENT_SYSTEM_FOREGROUND, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SC_MAXIMIZE, SC_RESTORE, SIZE_MINIMIZED, SW_SHOWMINNOACTIVE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND,
-    WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_MINIMIZE, WS_OVERLAPPEDWINDOW,
+    GetWindowLongPtrW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EVENT_SYSTEM_FOREGROUND,
+    GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SC_MAXIMIZE,
+    SC_RESTORE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWMINNOACTIVE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZE, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::asr::Engine;
@@ -44,15 +46,23 @@ const WM_ASR_FAIL: u32 = WM_APP + 3;
 pub const WM_SHOW_WIDGET: u32 = WM_APP + 4;
 const HOTKEY_ID: i32 = 1;
 const TIMER_CAP: usize = 1;
+const TIMER_MIC: usize = 2;
 const ID_LANG_RU: usize = 1001;
 const ID_LANG_EN: usize = 1002;
 const ID_AUTOSTART: usize = 1003;
 const ID_SETTINGS: usize = 1004;
 const ID_EXIT: usize = 1005;
 const ID_SHOW: usize = 1006;
+const ID_TASKBAR: usize = 1007;
+const ID_TRAY: usize = 1008;
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
+static JOB: AtomicU64 = AtomicU64::new(1);
+static TRAY_IDLE: AtomicIsize = AtomicIsize::new(0);
+static TRAY_REC: AtomicIsize = AtomicIsize::new(0);
+static TRAY_PROC: AtomicIsize = AtomicIsize::new(0);
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct App {
     hwnd: HWND,
@@ -60,7 +70,7 @@ struct App {
     cfg: Config,
     engine: Arc<Engine>,
     recorder: Option<Recorder>,
-    last_text: Arc<Mutex<Option<Result<String, String>>>>,
+    last_text: Arc<Mutex<Option<(u64, Result<String, String>)>>>,
     target: Option<Target>,
     pending_copy: Option<String>,
     started_by_hotkey: bool,
@@ -113,7 +123,7 @@ pub fn run(cfg: Config, engine: Engine) -> Result<(), String> {
         overlay::set_saved_pos(cfg.overlay_x, cfg.overlay_y);
 
         let hwnd = CreateWindowExW(
-            WS_EX_APPWINDOW,
+            WS_EX_TOOLWINDOW,
             w!("TinyDictationWnd"),
             w!("Диктовка"),
             WS_OVERLAPPEDWINDOW | WS_MINIMIZE,
@@ -140,7 +150,7 @@ pub fn run(cfg: Config, engine: Engine) -> Result<(), String> {
         if !small.0.is_null() {
             let _ = SendMessageW(hwnd, WM_SETICON_MSG, WPARAM(ICON_SMALL as usize), LPARAM(small.0 as isize));
         }
-        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
 
         let overlay = overlay::create(instance.into(), hwnd);
         let hook = SetWinEventHook(
@@ -170,7 +180,10 @@ pub fn run(cfg: Config, engine: Engine) -> Result<(), String> {
             });
         });
 
-        add_tray(hwnd)?;
+        apply_taskbar(hwnd, cfg.taskbar);
+        if cfg.tray {
+            add_tray(hwnd)?;
+        }
         let hk = parse_hotkey(&cfg.hotkey).map_err(|e| e)?;
         RegisterHotKey(hwnd, HOTKEY_ID, hk.modifiers, hk.vk).map_err(|_| {
             format!(
@@ -198,6 +211,7 @@ pub fn run(cfg: Config, engine: Engine) -> Result<(), String> {
             }
         }
         remove_tray(hwnd);
+        destroy_tray_icons();
         Ok(())
     }
 }
@@ -247,7 +261,7 @@ unsafe fn add_tray(hwnd: HWND) -> Result<(), String> {
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: overlay::make_tray_icon(false, false),
+        hIcon: tray_icon(false, false),
         ..Default::default()
     };
     write_tip(&mut nid, "Диктовка");
@@ -258,13 +272,16 @@ unsafe fn add_tray(hwnd: HWND) -> Result<(), String> {
 }
 
 unsafe fn update_tray(hwnd: HWND, recording: bool, processing: bool, tip: &str) {
+    if !with_app(|app| app.cfg.tray).unwrap_or(false) {
+        return;
+    }
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: overlay::make_tray_icon(recording, processing),
+        hIcon: tray_icon(recording, processing),
         ..Default::default()
     };
     write_tip(&mut nid, tip);
@@ -296,7 +313,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_SHOW_WIDGET => {
-            show_idle();
+            show_widget();
+            LRESULT(0)
+        }
+        overlay::WM_OVERLAY_MENU => {
+            show_menu(hwnd);
             LRESULT(0)
         }
         overlay::WM_OVERLAY_START => {
@@ -304,8 +325,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         overlay::WM_OVERLAY_STOP => {
-            diag::log("stop", &target_name(), &diag::foreground_process(), "widget");
-            stop_record();
+            if RECORDING.load(Ordering::SeqCst) {
+                diag::log("stop", &target_name(), &diag::foreground_process(), "widget");
+                stop_record();
+            }
             LRESULT(0)
         }
         overlay::WM_OVERLAY_CANCEL => {
@@ -328,13 +351,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if wparam.0 == TIMER_CAP && RECORDING.load(Ordering::SeqCst) {
                 diag::log("stop", &target_name(), &diag::foreground_process(), "timer");
                 stop_record();
+            } else if wparam.0 == TIMER_MIC {
+                poll_mic_error();
             }
             LRESULT(0)
         }
         WM_TRAY => {
             let ev = lparam.0 as u32;
             if ev == WM_LBUTTONUP {
-                show_idle();
+                toggle_widget();
             } else if ev == WM_RBUTTONUP {
                 show_menu(hwnd);
             }
@@ -347,31 +372,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SYSCOMMAND => {
             let cmd = (wparam.0 as u32) & 0xFFF0;
             if cmd == SC_RESTORE || cmd == SC_MAXIMIZE {
-                show_idle();
+                show_widget();
                 restore_foreign_focus();
-                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                if with_app(|app| app.cfg.taskbar).unwrap_or(false) {
+                    let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
-            if wparam.0 as u32 != SIZE_MINIMIZED {
+            if with_app(|app| app.cfg.taskbar).unwrap_or(false) && wparam.0 as u32 != SIZE_MINIMIZED {
                 let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if wparam.0 & 0xFFFF != 0 {
+            if wparam.0 & 0xFFFF != 0 && !MENU_OPEN.load(Ordering::SeqCst) {
                 restore_foreign_focus();
             }
             LRESULT(0)
         }
         WM_ASR_DONE => {
-            finish_asr(true);
+            finish_asr(wparam.0 as u64, true);
             LRESULT(0)
         }
         WM_ASR_FAIL => {
-            finish_asr(false);
+            finish_asr(wparam.0 as u64, false);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -388,26 +417,42 @@ unsafe fn show_menu(hwnd: HWND) {
     let ru_flag = if language == "ru" { MF_CHECKED } else { MF_UNCHECKED };
     let en_flag = if language == "en" { MF_CHECKED } else { MF_UNCHECKED };
     let auto_flag = if autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+    let taskbar_flag = if with_app(|app| app.cfg.taskbar).unwrap_or(false) {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let tray_flag = if with_app(|app| app.cfg.tray).unwrap_or(false) {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
     let _ = AppendMenuW(menu, MF_STRING, ID_SHOW, w!("Показать"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING | ru_flag, ID_LANG_RU, w!("Русский"));
     let _ = AppendMenuW(menu, MF_STRING | en_flag, ID_LANG_EN, w!("English"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING | auto_flag, ID_AUTOSTART, w!("Автозапуск"));
+    let _ = AppendMenuW(menu, MF_STRING | taskbar_flag, ID_TASKBAR, w!("Кнопка на панели задач"));
+    let _ = AppendMenuW(menu, MF_STRING | tray_flag, ID_TRAY, w!("Значок в трее"));
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Открыть настройки"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Выход"));
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
+    MENU_OPEN.store(true, Ordering::SeqCst);
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
     let _ = DestroyMenu(menu);
+    MENU_OPEN.store(false, Ordering::SeqCst);
     restore_foreign_focus();
 }
 
 unsafe fn handle_command(id: usize) {
     match id {
-        ID_SHOW => show_idle(),
+        ID_SHOW => show_widget(),
+        ID_TASKBAR => toggle_taskbar(),
+        ID_TRAY => toggle_tray(),
         ID_LANG_RU => {
             with_app(|app| {
                 app.cfg.language = "ru".into();
@@ -428,7 +473,7 @@ unsafe fn handle_command(id: usize) {
         }
         ID_SETTINGS => {
             let path = config_path();
-            let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+            let _ = std::process::Command::new(notepad_path()).arg(path).spawn();
         }
         ID_EXIT => {
             if let Some(hwnd) = with_app(|app| app.hwnd) {
@@ -471,12 +516,15 @@ unsafe fn start_record(from_hotkey: bool) {
         return;
     };
     let target = insert::capture_target();
+    let job = next_job();
     with_app(|app| {
         app.target = target;
         app.pending_copy = None;
         app.started_by_hotkey = from_hotkey;
         app.hide_after = from_hotkey && !visible;
         app.discard = false;
+        *app.last_text.lock().unwrap() = None;
+        let _ = job;
     });
     diag::log(
         if from_hotkey { "start_hotkey" } else { "start_widget" },
@@ -496,6 +544,7 @@ unsafe fn start_record(from_hotkey: bool) {
                 play(Chime::Start);
             }
             let _ = SetTimer(hwnd, TIMER_CAP, max_seconds * 1000, None);
+            let _ = SetTimer(hwnd, TIMER_MIC, 300, None);
         }
         Err(e) => {
             diag::log("mic_error", &target_name(), &diag::foreground_process(), "start_failed");
@@ -505,6 +554,9 @@ unsafe fn start_record(from_hotkey: bool) {
 }
 
 unsafe fn stop_record() {
+    if !RECORDING.load(Ordering::SeqCst) {
+        return;
+    }
     let Some((hwnd, overlay, overlay_on, beep_on, rec, engine, lang, slot)) = with_app(|app| {
         (
             app.hwnd,
@@ -521,6 +573,16 @@ unsafe fn stop_record() {
     };
     RECORDING.store(false, Ordering::SeqCst);
     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_CAP);
+    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_MIC);
+    let Some(rec) = rec else {
+        if !BUSY.load(Ordering::SeqCst) {
+            update_tray(hwnd, false, false, "Диктовка");
+            if overlay::is_visible() {
+                show_idle();
+            }
+        }
+        return;
+    };
     if overlay_on || overlay::is_visible() {
         overlay::show(overlay, Mode::Processing, false);
     }
@@ -528,18 +590,23 @@ unsafe fn stop_record() {
     if beep_on {
         play(Chime::Stop);
     }
-    let Some(rec) = rec else { return };
     BUSY.store(true, Ordering::SeqCst);
+    let job = current_job();
     let hwnd_bits = hwnd.0 as isize;
     thread::spawn(move || {
         let result = rec.stop().and_then(|pcm| engine.transcribe(&pcm, &lang));
-        *slot.lock().unwrap() = Some(result);
-        let ok = slot.lock().unwrap().as_ref().unwrap().is_ok();
+        let ok = result.is_ok();
+        {
+            let mut slot = slot.lock().unwrap();
+            if job == current_job() {
+                *slot = Some((job, result));
+            }
+        }
         let hwnd = HWND(hwnd_bits as *mut _);
         let _ = PostMessageW(
             hwnd,
             if ok { WM_ASR_DONE } else { WM_ASR_FAIL },
-            WPARAM(0),
+            WPARAM(job as usize),
             LPARAM(0),
         );
     });
@@ -547,12 +614,18 @@ unsafe fn stop_record() {
 
 unsafe fn cancel_dictation() {
     diag::log("cancel", &target_name(), &diag::foreground_process(), "no_insert");
-    with_app(|app| app.discard = true);
+    next_job();
+    with_app(|app| {
+        app.discard = true;
+        *app.last_text.lock().unwrap() = None;
+    });
     if RECORDING.load(Ordering::SeqCst) {
         let rec = with_app(|app| app.recorder.take()).flatten();
         RECORDING.store(false, Ordering::SeqCst);
         if let Some(hwnd) = with_app(|app| app.hwnd) {
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_CAP);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_MIC);
+            update_tray(hwnd, false, false, "Диктовка");
         }
         if let Some(rec) = rec {
             thread::spawn(move || {
@@ -564,7 +637,10 @@ unsafe fn cancel_dictation() {
     settle_widget();
 }
 
-unsafe fn finish_asr(ok: bool) {
+unsafe fn finish_asr(job: u64, ok: bool) {
+    if !asr_result_is_current(job, current_job()) {
+        return;
+    }
     let Some((hwnd, slot, discard, target, hide_after)) = with_app(|app| {
         (
             app.hwnd,
@@ -578,7 +654,13 @@ unsafe fn finish_asr(ok: bool) {
     };
     BUSY.store(false, Ordering::SeqCst);
     update_tray(hwnd, false, false, "Диктовка");
-    let result = slot.lock().unwrap().take();
+    let result = slot.lock().unwrap().take().and_then(|(done, result)| {
+        if done == job {
+            Some(result)
+        } else {
+            None
+        }
+    });
     if discard {
         settle_widget();
         return;
@@ -600,6 +682,65 @@ unsafe fn finish_asr(ok: bool) {
             message("Не удалось распознать речь.", true);
         }
         None => settle_widget(),
+    }
+}
+
+fn next_job() -> u64 {
+    JOB.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn current_job() -> u64 {
+    JOB.load(Ordering::SeqCst)
+}
+
+pub(crate) fn asr_result_is_current(posted: u64, current: u64) -> bool {
+    posted != 0 && posted == current
+}
+
+unsafe fn tray_icon(recording: bool, processing: bool) -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    let slot = if recording {
+        &TRAY_REC
+    } else if processing {
+        &TRAY_PROC
+    } else {
+        &TRAY_IDLE
+    };
+    let bits = slot.load(Ordering::SeqCst);
+    if bits != 0 {
+        return windows::Win32::UI::WindowsAndMessaging::HICON(bits as *mut _);
+    }
+    let icon = overlay::make_tray_icon(recording, processing);
+    slot.store(icon.0 as isize, Ordering::SeqCst);
+    icon
+}
+
+unsafe fn destroy_tray_icons() {
+    for slot in [&TRAY_IDLE, &TRAY_REC, &TRAY_PROC] {
+        let bits = slot.swap(0, Ordering::SeqCst);
+        if bits != 0 {
+            let _ = DestroyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(bits as *mut _));
+        }
+    }
+}
+
+pub(crate) fn autostart_command(exe: &str) -> String {
+    format!("\"{}\"", exe.replace('"', ""))
+}
+
+fn notepad_path() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    std::path::PathBuf::from(root).join("System32").join("notepad.exe")
+}
+
+unsafe fn poll_mic_error() {
+    if !RECORDING.load(Ordering::SeqCst) {
+        return;
+    }
+    let err = with_app(|app| app.recorder.as_ref().and_then(|rec| rec.error_message())).flatten();
+    if let Some(err) = err {
+        diag::log("mic_error", &target_name(), &diag::foreground_process(), "late");
+        cancel_dictation();
+        message(&err, true);
     }
 }
 
@@ -640,12 +781,102 @@ unsafe fn copy_pending() {
     match insert::copy_text(&text) {
         Ok(()) => {
             diag::log("copy", &target_name(), &diag::foreground_process(), "ok");
+            with_app(|app| app.pending_copy = None);
             show_idle();
         }
         Err(e) => {
             diag::log("copy", &target_name(), &diag::foreground_process(), "fail");
             message(&e, true);
         }
+    }
+}
+
+unsafe fn toggle_widget() {
+    if overlay::is_visible() {
+        if let Some(overlay) = with_app(|app| app.overlay) {
+            overlay::hide(overlay);
+        }
+    } else {
+        show_widget();
+    }
+}
+
+unsafe fn show_widget() {
+    if RECORDING.load(Ordering::SeqCst) {
+        if let Some(overlay) = with_app(|app| app.overlay) {
+            overlay::show(overlay, Mode::Recording, false);
+        }
+        return;
+    }
+    if BUSY.load(Ordering::SeqCst) {
+        if let Some(overlay) = with_app(|app| app.overlay) {
+            overlay::show(overlay, Mode::Processing, false);
+        }
+        return;
+    }
+    show_idle();
+}
+
+unsafe fn toggle_taskbar() {
+    let Some(hwnd) = with_app(|app| {
+        app.cfg.taskbar = !app.cfg.taskbar;
+        let _ = app.cfg.save(&config_path());
+        (app.hwnd, app.cfg.taskbar)
+    })
+    .map(|(hwnd, taskbar)| {
+        apply_taskbar(hwnd, taskbar);
+        hwnd
+    }) else {
+        return;
+    };
+    let _ = hwnd;
+}
+
+unsafe fn toggle_tray() {
+    let Some((hwnd, tray)) = with_app(|app| {
+        app.cfg.tray = !app.cfg.tray;
+        let _ = app.cfg.save(&config_path());
+        (app.hwnd, app.cfg.tray)
+    }) else {
+        return;
+    };
+    if tray {
+        let _ = add_tray(hwnd);
+    } else {
+        remove_tray(hwnd);
+    }
+}
+
+unsafe fn apply_taskbar(hwnd: HWND, enabled: bool) {
+    let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if enabled {
+        ex |= WS_EX_APPWINDOW.0;
+        ex &= !WS_EX_TOOLWINDOW.0;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        ex &= !WS_EX_APPWINDOW.0;
+        ex |= WS_EX_TOOLWINDOW.0;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -769,7 +1000,8 @@ fn set_autostart(enable: bool) -> Result<(), String> {
         .map_err(|_| "Не удалось изменить автозапуск.".to_string())?;
         let result = if enable {
             let exe = std::env::current_exe().map_err(|_| "Не найден путь программы.".to_string())?;
-            let mut wide: Vec<u16> = exe.to_string_lossy().encode_utf16().collect();
+            let command = autostart_command(&exe.to_string_lossy());
+            let mut wide: Vec<u16> = command.encode_utf16().collect();
             wide.push(0);
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(key, w!("TinyDictation"), 0, REG_SZ, Some(bytes))
@@ -781,5 +1013,32 @@ fn set_autostart(enable: bool) -> Result<(), String> {
         };
         let _ = RegCloseKey(key);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_recognition_is_rejected() {
+        assert!(asr_result_is_current(4, 4));
+        assert!(!asr_result_is_current(3, 4));
+        assert!(!asr_result_is_current(0, 0));
+    }
+
+    #[test]
+    fn autostart_path_is_quoted() {
+        assert_eq!(
+            autostart_command(r"C:\Program Files\Dictation\dictation.exe"),
+            r#""C:\Program Files\Dictation\dictation.exe""#
+        );
+    }
+
+    #[test]
+    fn notepad_comes_from_system32() {
+        let path = notepad_path();
+        assert!(path.ends_with(r"System32\notepad.exe"));
+        assert!(path.is_absolute());
     }
 }

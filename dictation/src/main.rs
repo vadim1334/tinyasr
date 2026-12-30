@@ -146,7 +146,7 @@ fn run_self_test(args: &[String], i: usize) -> i32 {
 fn print_help() {
     println!(
         "Диктовка — офлайн-распознавание речи.\n\
-         Запуск без параметров: значок в трее.\n\
+         Запуск без параметров показывает плашку.\n\
          Горячая клавиша по умолчанию: Ctrl+Alt+D\n\
          Проверка: dictation.exe --self-test вход.wav результат.txt [--lang ru|en]"
     );

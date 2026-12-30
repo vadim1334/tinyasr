@@ -16,7 +16,7 @@ pub fn parse_hotkey(spec: &str) -> Result<Hotkey, String> {
         if token.is_empty() {
             continue;
         }
-        match token.to_ascii_lowercase().as_str() {
+        match token.to_lowercase().as_str() {
             "ctrl" | "control" | "контроль" => modifiers |= MOD_CONTROL,
             "alt" => modifiers |= MOD_ALT,
             "shift" | "шифт" => modifiers |= MOD_SHIFT,
@@ -53,7 +53,7 @@ fn parse_vk(token: &str) -> Result<u32, String> {
             return Ok(c as u32);
         }
     }
-    match token.to_ascii_lowercase().as_str() {
+    match token.to_lowercase().as_str() {
         "pause" => Ok(0x13),
         "insert" | "ins" => Ok(0x2D),
         "home" => Ok(0x24),
@@ -85,5 +85,11 @@ mod tests {
     #[test]
     fn rejects_two_main_keys() {
         assert!(parse_hotkey("Ctrl+A+B").is_err());
+    }
+
+    #[test]
+    fn parses_capitalized_russian_modifier() {
+        let hotkey = parse_hotkey("Контроль+Alt+D").unwrap();
+        assert_ne!(hotkey.modifiers & MOD_CONTROL, HOT_KEY_MODIFIERS(0));
     }
 }

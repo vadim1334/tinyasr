@@ -43,7 +43,17 @@ impl Recorder {
                 }
             })
             .map_err(|_| "Не удалось запустить запись с микрофона.".to_string())?;
-        thread::sleep(Duration::from_millis(80));
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(25));
+            if let Some(err) = error.lock().unwrap().clone() {
+                stop.store(true, Ordering::SeqCst);
+                let _ = thread.join();
+                return Err(err);
+            }
+            if !samples.lock().unwrap().is_empty() {
+                break;
+            }
+        }
         if let Some(err) = error.lock().unwrap().clone() {
             stop.store(true, Ordering::SeqCst);
             let _ = thread.join();
@@ -56,6 +66,10 @@ impl Recorder {
             error,
             thread: Some(thread),
         })
+    }
+
+    pub fn error_message(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
     }
 
     pub fn stop(mut self) -> Result<Vec<f32>, String> {
@@ -117,7 +131,13 @@ unsafe fn capture_loop_inner(
     if mix.is_null() {
         return Err(mic_error());
     }
-    let format = FormatInfo::from_wave(mix)?;
+    let format = match FormatInfo::from_wave(mix) {
+        Ok(format) => format,
+        Err(e) => {
+            CoTaskMemFree(Some(mix as *const _ as *const _));
+            return Err(e);
+        }
+    };
     *sample_rate.lock().unwrap() = format.sample_rate;
     let max_samples = max_seconds as usize * format.sample_rate as usize;
     let hr_init = client.Initialize(
@@ -192,16 +212,26 @@ impl FormatInfo {
     unsafe fn from_wave(ptr: *const WAVEFORMATEX) -> Result<Self, String> {
         let w = &*ptr;
         let mut float = w.wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+        let mut subtype_ok = true;
         if w.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+            if w.cbSize < 22 {
+                return Err(mic_error());
+            }
             let ext = ptr as *const WAVEFORMATEXTENSIBLE;
             let sub = (*ext).SubFormat;
             float = sub == windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-            if !float && w.wBitsPerSample != 16 && w.wBitsPerSample != 32 {
-                return Err(mic_error());
-            }
-        } else if w.wFormatTag != WAVE_FORMAT_PCM && w.wFormatTag != WAVE_FORMAT_IEEE_FLOAT {
-            return Err(mic_error());
+            subtype_ok = float
+                || sub == windows::core::GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
         }
+        validate_capture_format(
+            w.wFormatTag,
+            w.nChannels,
+            w.nSamplesPerSec,
+            w.wBitsPerSample,
+            w.nBlockAlign,
+            float,
+            subtype_ok,
+        )?;
         Ok(Self {
             sample_rate: w.nSamplesPerSec,
             channels: w.nChannels,
@@ -269,6 +299,57 @@ fn update_level(chunk: &[f32]) {
     crate::overlay::set_level(smoothed);
 }
 
+fn validate_capture_format(
+    tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    block_align: u16,
+    float: bool,
+    subtype_ok: bool,
+) -> Result<(), String> {
+    if !subtype_ok {
+        return Err(mic_error());
+    }
+    if tag != WAVE_FORMAT_PCM && tag != WAVE_FORMAT_IEEE_FLOAT && tag != WAVE_FORMAT_EXTENSIBLE {
+        return Err(mic_error());
+    }
+    if channels == 0 || channels > 8 || sample_rate < 8_000 || sample_rate > 192_000 {
+        return Err(mic_error());
+    }
+    let bytes = match (float, bits) {
+        (true, 32) => 4u16,
+        (false, 16) => 2u16,
+        (false, 32) => 4u16,
+        _ => return Err(mic_error()),
+    };
+    let expected = channels.checked_mul(bytes).ok_or_else(mic_error)?;
+    if block_align != expected {
+        return Err(mic_error());
+    }
+    Ok(())
+}
+
 fn mic_error() -> String {
     "Не удалось открыть микрофон. Проверьте, что микрофон подключён и разрешён в параметрах конфиденциальности Windows.".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_pcm16_mono() {
+        assert!(validate_capture_format(WAVE_FORMAT_PCM, 1, 48_000, 16, 2, false, true).is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_microphone_formats() {
+        assert!(validate_capture_format(WAVE_FORMAT_PCM, 0, 48_000, 16, 2, false, true).is_err());
+        assert!(validate_capture_format(WAVE_FORMAT_PCM, 1, 0, 16, 2, false, true).is_err());
+        assert!(validate_capture_format(WAVE_FORMAT_PCM, 1, 48_000, 8, 1, false, true).is_err());
+        assert!(validate_capture_format(WAVE_FORMAT_PCM, 2, 48_000, 16, 2, false, true).is_err());
+        assert!(validate_capture_format(WAVE_FORMAT_IEEE_FLOAT, 1, 48_000, 16, 2, true, true).is_err());
+        assert!(validate_capture_format(WAVE_FORMAT_EXTENSIBLE, 1, 48_000, 16, 2, false, false).is_err());
+    }
 }

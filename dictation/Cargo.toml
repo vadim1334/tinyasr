@@ -3,7 +3,7 @@ name = "dictation"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Offline Windows tray dictation using tinyasr"
+description = "Offline Windows dictation using tinyasr"
 publish = false
 
 [dependencies]

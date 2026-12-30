@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_PURGE};
 
 static PLAYING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
@@ -17,6 +17,9 @@ pub fn play(kind: Chime) {
         Chime::Stop => render_chime(&[659.25, 493.88], 0.14),
     };
     if let Ok(mut slot) = PLAYING.lock() {
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_PURGE);
+        }
         *slot = wav;
         unsafe {
             let _ = PlaySoundW(

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -123,12 +123,15 @@ pub fn copy_text(text: &str) -> Result<(), String> {
                 .map_err(|_| "Не удалось выделить память для буфера обмена.".to_string())?;
             let ptr = GlobalLock(mem) as *mut u16;
             if ptr.is_null() {
+                let _ = GlobalFree(mem);
                 return Err("Не удалось записать текст в буфер обмена.".into());
             }
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
             let _ = GlobalUnlock(mem);
-            SetClipboardData(13, HANDLE(mem.0))
-                .map_err(|_| "Не удалось положить текст в буфер обмена.".to_string())?;
+            if SetClipboardData(13, HANDLE(mem.0)).is_err() {
+                let _ = GlobalFree(mem);
+                return Err("Не удалось положить текст в буфер обмена.".into());
+            }
             Ok(())
         })();
         let _ = CloseClipboard();
@@ -145,10 +148,30 @@ pub fn mask_alt_menu() {
     }
 }
 
+pub fn flatten_line_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(' ');
+        } else if ch == '\n' || ch == '\u{2028}' || ch == '\u{2029}' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn insert_text(text: &str, target: Target) -> Result<(), String> {
+    let text = flatten_line_breaks(text);
     if text.is_empty() {
         return Ok(());
     }
+    let text = text.as_str();
     if !restore_target(target) {
         return Err("Не удалось вернуть фокус в исходное окно.".into());
     }
@@ -170,6 +193,18 @@ pub fn insert_text(text: &str, target: Target) -> Result<(), String> {
             return Err("Не удалось вставить текст: служебные клавиши ещё нажаты.".into());
         }
         send_unicode(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_breaks_become_spaces() {
+        assert_eq!(flatten_line_breaks("привет\nмир"), "привет мир");
+        assert_eq!(flatten_line_breaks("а\r\nб\rв"), "а б в");
+        assert!(!flatten_line_breaks("строка\nещё").contains('\n'));
     }
 }
 

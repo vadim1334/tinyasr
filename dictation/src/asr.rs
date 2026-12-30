@@ -6,6 +6,9 @@ use tinyasr::{Models, Transcription, Word};
 
 use crate::config::exe_dir;
 
+const MAX_MODEL_FILE: u64 = 80 * 1024 * 1024;
+const MAX_MODEL_RAW: u64 = 128 * 1024 * 1024;
+
 pub struct Engine {
     models: Models,
 }
@@ -64,21 +67,26 @@ fn read_model(names: &[&str]) -> Result<Vec<u8>, String> {
             names[0]
         )
     })?;
+    let meta = fs::metadata(&path).map_err(|_| format!("Не удалось прочитать {}", path.display()))?;
+    if meta.len() > MAX_MODEL_FILE {
+        return Err(format!("Файл модели слишком большой: {}", path.display()));
+    }
     let raw = fs::read(&path).map_err(|_| format!("Не удалось прочитать {}", path.display()))?;
     if is_gzip(&raw) || path.extension().and_then(|e| e.to_str()) == Some("gz") {
-        gunzip(&raw).map_err(|_| format!("Не удалось распаковать {}", path.display()))
+        gunzip_limited(&raw, MAX_MODEL_RAW).map_err(|_| format!("Не удалось распаковать {}", path.display()))
+    } else if raw.len() as u64 > MAX_MODEL_RAW {
+        Err(format!("Файл модели слишком большой: {}", path.display()))
     } else {
         Ok(raw)
     }
 }
 
+fn model_dirs() -> Vec<PathBuf> {
+    vec![exe_dir().join("models"), exe_dir()]
+}
+
 fn find_model(names: &[&str]) -> Option<PathBuf> {
-    let mut dirs = vec![exe_dir().join("models"), exe_dir()];
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("models"));
-        dirs.push(cwd);
-    }
-    for dir in dirs {
+    for dir in model_dirs() {
         for name in names {
             let p = dir.join(name);
             if p.is_file() {
@@ -93,10 +101,16 @@ fn is_gzip(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
 }
 
-fn gunzip(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut dec = GzDecoder::new(bytes);
+fn gunzip_limited(bytes: &[u8], max: u64) -> std::io::Result<Vec<u8>> {
+    let mut dec = GzDecoder::new(bytes).take(max.saturating_add(1));
     let mut out = Vec::new();
     dec.read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "модель после распаковки слишком большая",
+        ));
+    }
     Ok(out)
 }
 
@@ -111,4 +125,39 @@ pub fn model_hint_paths() -> (PathBuf, PathBuf) {
         Path::new("models").join("en-ru-uk.tzf.gz"),
         Path::new("models").join("silero_vad.onnx.gz"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn model_search_stays_next_to_the_program() {
+        let exe = exe_dir();
+        let dirs = model_dirs();
+        assert_eq!(dirs, vec![exe.join("models"), exe.clone()]);
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd != exe && cwd.join("models") != exe.join("models") {
+                assert!(!dirs.contains(&cwd));
+                assert!(!dirs.contains(&cwd.join("models")));
+            }
+        }
+    }
+
+    #[test]
+    fn gzip_limit_rejects_oversized_output() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&[7u8; 64]).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(gunzip_limited(&gz, 16).is_err());
+        assert_eq!(gunzip_limited(&gz, 64).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn rejects_truncated_gzip() {
+        assert!(gunzip_limited(&[0x1f, 0x8b, 0x08, 0x00], 1024).is_err());
+    }
 }
